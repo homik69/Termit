@@ -1,135 +1,122 @@
+use super::Process;
+use std::collections::HashSet;
+use std::fs::read_to_string;
 use std::process::Command;
-use crate::stats::{Process, SortMode};
+
+fn nth_u64(s: &str, n: usize) -> Option<u64> {
+    s.split_whitespace().nth(n)?.parse().ok()
+}
 
 pub fn get_cpu_ticks() -> (u64, u64) {
-    let cpuinfo = std::fs::read_to_string("/proc/stat").unwrap_or_default();
-    let usage = cpuinfo.lines().next().unwrap().split_whitespace().skip(1);
-    let usage_to_vec: Vec<u64> = usage.map(|x| x.parse::<u64>().unwrap()).collect();
-    return (usage_to_vec[3] + usage_to_vec[4], usage_to_vec.iter().sum());
+    let stat = read_to_string("/proc/stat").unwrap_or_default();
+    let v: Vec<u64> = stat
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|x| x.parse().ok())
+        .collect();
+
+    if v.len() >= 5 { (v[3] + v[4], v.iter().sum()) } else { (0, 0) }
 }
 
 pub fn get_cpu_name() -> String {
-    let cpu = std::fs::read_to_string("/proc/cpuinfo").unwrap();
-
-    cpu.lines()
-        .find(|line| line.starts_with("model name"))
-        .and_then(|line| line.split(':').nth(1))
-        .map(|name| name.trim().to_string())
-        .unwrap_or_else(|| "Unknown CPU".to_string())
+    read_to_string("/proc/cpuinfo")
+        .unwrap_or_default()
+        .lines()
+        .find(|l| l.starts_with("model name"))
+        .and_then(|l| l.split(':').nth(1))
+        .map_or_else(|| "Unknown CPU".to_string(), |n| n.trim().to_string())
 }
 
 pub fn get_gpu_name() -> String {
-    let output = Command::new("lspci").output().ok();
-
-    let stdout = match output {
-        Some(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        None => return "Unknown GPU".to_string(),
-    };
-
-    stdout
-        .lines()
-        .find(|line| line.contains("VGA compatible controller") || line.contains("3D controller"))
-        .and_then(|line| line.split(':').nth(2))
-        .map(|name| name.trim().to_string())
+    Command::new("lspci")
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find(|l| l.contains("VGA compatible controller") || l.contains("3D controller"))
+                .and_then(|l| l.split(':').nth(2))
+                .map(|n| n.trim().to_string())
+        })
         .unwrap_or_else(|| "Unknown GPU".to_string())
 }
 
 pub fn get_ram_info() -> (u32, u32) {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
-    let mut total_kb = 0;
-    let mut available_kb = 0;
-    for line in meminfo.lines() {
-        if line.starts_with("MemTotal:") {
-            total_kb = line
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .parse::<u32>()
-                .unwrap();
-        }
-
-        if line.starts_with("MemAvailable:") {
-            available_kb = line
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .parse::<u32>()
-                .unwrap();
-        }
-    }
-
-    return (((total_kb - available_kb) / 1024), (total_kb / 1024));
+    let meminfo = read_to_string("/proc/meminfo").unwrap_or_default();
+    let field = |key: &str| {
+        meminfo
+            .lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| nth_u64(l, 1))
+            .unwrap_or(0)
+    };
+    let total = field("MemTotal:");
+    let available = field("MemAvailable:");
+    ((total.saturating_sub(available) / 1024) as u32, (total / 1024) as u32)
 }
 
-pub fn get_processes(sort_by: SortMode) -> Vec<Process> {
-    let mut processes = Vec::new();
-
-    let entries = match std::fs::read_dir("/proc") {
-        Ok(dir) => dir,
-        Err(_) => return processes,
+fn gpu_time_ns(pid: u32) -> u64 {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return 0;
     };
 
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-
-        let pid = match name_str.parse::<u32>() {
-            Ok(comm) => comm,
-            Err(_) => continue,
+    let mut clients = HashSet::new();
+    let mut total = 0;
+    for fd in fds.flatten() {
+        if !std::fs::read_link(fd.path()).is_ok_and(|t| t.starts_with("/dev/dri")) {
+            continue;
+        }
+        let Ok(info) = read_to_string(format!("/proc/{pid}/fdinfo/{}", fd.file_name().to_string_lossy())) else {
+            continue;
         };
-
-        let comm_path = format!("/proc/{}/comm", pid);
-        let proc_name = match std::fs::read_to_string(&comm_path) {
-            Ok(comm) => comm.trim().to_string(),
-            Err(_) => continue,
+        let Some(client) = info.lines().find_map(|l| l.strip_prefix("drm-client-id:")) else {
+            continue;
         };
-
-        let statm_path = format!("/proc/{}/statm", pid);
-        let ram_mb = match std::fs::read_to_string(&statm_path) {
-            Ok(statm) => statm
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u64>().ok())
-                .map(|pages| ((pages * 4) / 1024) as u32)
-                .unwrap_or(0),
-            Err(_) => 0,
-        };
-
-        let stat_path = format!("/proc/{}/stat", pid);
-        let cpu_ticks = match std::fs::read_to_string(&stat_path) {
-            Ok(content) => {
-                if let Some(rest) = content.rfind(')').map(|idx| &content[idx + 2..]) {
-                    let parts: Vec<&str> = rest.split_whitespace().collect();
-                    let utime = parts
-                        .get(11)
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    let stime = parts
-                        .get(12)
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    utime + stime
-                } else {
-                    0
-                }
-            }
-            Err(_) => 0,
-        };
-
-        processes.push(Process {
-            pid,
-            name: proc_name,
-            ram_mb: ram_mb,
-            cpu_ticks,
-        });
+        if clients.insert(client.trim().to_string()) {
+            total += info
+                .lines()
+                .filter(|l| l.starts_with("drm-engine-") && !l.starts_with("drm-engine-capacity"))
+                .filter_map(|l| nth_u64(l, 1))
+                .sum::<u64>();
+        }
     }
+    total
+}
 
-    // processes.sort_by_key(|p| p.pid);
+pub fn list_processes() -> Vec<Process> {
+    let ns_per_tick = 1_000_000_000 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
 
-    match sort_by {
-        SortMode::Ram => processes.sort_by(|a, b| b.ram_mb.cmp(&a.ram_mb)),
-        SortMode::Cpu => processes.sort_by(|a, b| b.cpu_ticks.cmp(&a.cpu_ticks)),
-    }
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let read = |file: &str| read_to_string(format!("/proc/{pid}/{file}"));
 
-    processes
+            let name = read("comm").ok()?.trim().to_string();
+            let ram_mb = read("statm")
+                .ok()
+                .and_then(|s| nth_u64(&s, 1))
+                .map_or(0, |pages| (pages * 4 / 1024) as u32);
+            let stat = read("stat").unwrap_or_default();
+            let cpu_ticks = stat.rfind(')').map_or(0, |i| {
+                let rest = &stat[i + 1..];
+                nth_u64(rest, 11).unwrap_or(0) + nth_u64(rest, 12).unwrap_or(0)
+            });
+
+            Some(Process {
+                pid,
+                name,
+                ram_mb,
+                cpu_time_ns: cpu_ticks * ns_per_tick,
+                gpu_time_ns: gpu_time_ns(pid),
+                ..Default::default()
+            })
+        })
+        .collect()
 }
